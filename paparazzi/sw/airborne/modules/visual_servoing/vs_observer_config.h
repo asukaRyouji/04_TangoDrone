@@ -41,8 +41,12 @@
 #define VS_OBS_OF_GAIN 1.0
 #define VS_OBS_OF_BUFFER_S 0.016536834788524343
 #define VS_OBS_OE_BUFFER_S 0
+#ifndef VS_OE_Q
 #define VS_OE_Q 6.715867380013829
+#endif
+#ifndef VS_OE_GAIN
 #define VS_OE_GAIN 0.28235979283956864
+#endif
 /* Command-to-acceleration fit for the bounded lateral command input. */
 #ifndef VS_MODEL_GAIN
 #define VS_MODEL_GAIN 1.0091425226221304
@@ -59,7 +63,9 @@
 #ifndef VS_MODEL_DRAG
 #define VS_MODEL_DRAG 0.985664360409502
 #endif
-#define VS_MODEL_QUIET_WARMUP_S 2.0
+#define VS_MODEL_WARMUP_S 2.0
+/* Keep the constant used by existing logger metadata writers. */
+#define VS_MODEL_QUIET_WARMUP_S VS_MODEL_WARMUP_S
 #define VS_MODEL_COMMAND_MAX_GAP_S 0.05
 #define VS_OBS_H0_WINDOW_S 0.045
 #define VS_OBS_NORMALIZATION_DELAY_S 0.022112122381593415

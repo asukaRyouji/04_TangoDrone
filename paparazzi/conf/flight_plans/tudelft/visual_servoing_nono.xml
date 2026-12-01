@@ -40,9 +40,9 @@ inline void requestVisualServo(void)
 </header>
   <waypoints>
     <waypoint lat="51.990634" lon="4.376789" name="HOME"/>
-    <waypoint name="2" x="-0.2186" y="0.2331" height="1.0"/>
-    <waypoint name="3" x="-0.1876" y="0.0833" height="1.0"/>
-    <waypoint name="4" x="0.0158" y="-0.3192" height="1.0"/>
+    <waypoint name="2" x="-0.2669" y="0.2055" height="1.0"/>
+    <waypoint name="3" x="-0.2347" y="0.0562" height="1.0"/>
+    <waypoint name="4" x="-0.0324" y="-0.3468" height="1.0"/>
     <waypoint name="5" x="0.30" y="-1.0" height="1.0"/>
     <waypoint name="CLIMB" x="-0.3" y="0.0"/>
     <waypoint name="STDBY" x="-0.3" y="0.0" height="1."/>
@@ -152,7 +152,7 @@ inline void requestVisualServo(void)
 
       <!-- First establish exactly the same target that SETTLE will hold/capture. -->
       <call_once fun="setNav()"/>
-      <go wp="2"/>
+      <go wp="3"/>
       <!-- Arm the settle gate; this does not switch the mode. -->
       <call_once fun="requestVisualServo()"/>
 
@@ -160,7 +160,7 @@ inline void requestVisualServo(void)
         Standard NAV continues holding STDBY until the observer reports
         readiness and selects AP_MODE_MODULE.
       -->
-      <stay wp="2"/>
+      <stay wp="3"/>
 
     </block>
 

@@ -180,6 +180,8 @@ static bool visual_servoing_pose_available(void)
 #define VS_PITCH_TRIM_AVG_TIME_US 300000U
 #define VS_PITCH_TRIM_MIN_SAMPLES 20U
 #define VS_PITCH_TRIM_ABS_MAX_DEG 3.0f
+#define VS_PITCH_TRIM_MAX_SAMPLE_GAP_US 50000U
+#define VS_PITCH_TRIM_CAPACITY 512U
 
 /*
  * ==============================================================
@@ -215,11 +217,7 @@ static bool visual_servoing_pose_available(void)
 
 
 /*
- * Require at least 0.50 s of continuously settled NAV data for
- * the roll-trim estimate.
- *
- * This is deliberately longer than the current 0.30 s settle
- * dwell.
+ * Minimum duration of the uninterrupted roll-trim averaging interval.
  */
 #ifndef VS_ROLL_TRIM_AVG_TIME
 #define VS_ROLL_TRIM_AVG_TIME 0.30f
@@ -227,10 +225,7 @@ static bool visual_servoing_pose_available(void)
 
 
 /*
- * Minimum number of valid samples.
- *
- * At ~128 Hz observer rate, 0.50 s normally gives ~64 samples.
- * Twenty is only a sanity guard against abnormally sparse updates.
+ * Also require a minimum number of valid samples.
  */
 #ifndef VS_ROLL_TRIM_MIN_SAMPLES
 #define VS_ROLL_TRIM_MIN_SAMPLES 20U
@@ -730,6 +725,106 @@ struct VsImagePositionReference {
 
 static struct VsImagePositionReference lateral_image_reference;
 
+#ifndef VS_SIM_NO_EXT_POSE
+#define VS_NAV_REPLAY_WINDOW_S 0.30
+#define VS_NAV_REPLAY_CAPACITY 256U
+
+struct VsNavReplaySample {
+  double time_s;
+  float requested_roll_accel;
+  float right_velocity;
+};
+
+static struct {
+  struct VsNavReplaySample samples[VS_NAV_REPLAY_CAPACITY];
+  unsigned next;
+  unsigned count;
+} nav_replay;
+
+static void visual_servoing_record_nav_sample(uint32_t now_us, float requested_roll)
+{
+  const struct VsNavReplaySample sample = {
+    .time_s = visual_servoing_time_s(now_us),
+    .requested_roll_accel = 9.81f * tanf(requested_roll),
+    .right_velocity = visual_servoing.settle_right_velocity,
+  };
+  if (!isfinite(sample.time_s) || !isfinite(sample.requested_roll_accel) ||
+      !isfinite(sample.right_velocity)) {
+    nav_replay.count = 0U;
+    return;
+  }
+
+  if (nav_replay.count) {
+    const unsigned last = (nav_replay.next + VS_NAV_REPLAY_CAPACITY - 1U) % VS_NAV_REPLAY_CAPACITY;
+    const double dt = sample.time_s - nav_replay.samples[last].time_s;
+    if (dt == 0.0) {
+      nav_replay.samples[last] = sample;
+      return;
+    }
+    if (dt < 0.0 || dt > VS_MODEL_COMMAND_MAX_GAP_S) {
+      nav_replay.count = 0U;
+    }
+  }
+
+  nav_replay.samples[nav_replay.next] = sample;
+  nav_replay.next = (nav_replay.next + 1U) % VS_NAV_REPLAY_CAPACITY;
+  if (nav_replay.count < VS_NAV_REPLAY_CAPACITY) {
+    nav_replay.count++;
+  }
+}
+
+static void visual_servoing_replay_nav_model(double entry_s)
+{
+  struct VsModel *model = &vs_distance_observer.model;
+  const float trim_accel = visual_servoing.mu_y_trim;
+  if (!model->ready || nav_replay.count < 2U || !isfinite(trim_accel)) {
+    return;
+  }
+
+  unsigned count = nav_replay.count;
+  unsigned first = (nav_replay.next + VS_NAV_REPLAY_CAPACITY - count) % VS_NAV_REPLAY_CAPACITY;
+  const unsigned last = (nav_replay.next + VS_NAV_REPLAY_CAPACITY - 1U) % VS_NAV_REPLAY_CAPACITY;
+  const double age = entry_s - nav_replay.samples[last].time_s;
+  if (!(age >= 0.0 && age <= VS_MODEL_COMMAND_MAX_GAP_S)) {
+    return;
+  }
+
+  while (count > 1U && nav_replay.samples[first].time_s < entry_s - VS_NAV_REPLAY_WINDOW_S) {
+    first = (first + 1U) % VS_NAV_REPLAY_CAPACITY;
+    count--;
+  }
+
+  const double first_query_s = entry_s - VS_OBS_ACCEL_ALIGNMENT_S - VS_MODEL_DELAY_S;
+  if (count < 2U || nav_replay.samples[first].time_s > first_query_s) {
+    return;
+  }
+
+  /*
+   * Recording has already checked timestamps and continuity. Rebuild the
+   * model from the earliest retained measured velocity, using the flight
+   * trim as the common acceleration reference on both sides of entry.
+   */
+  const double warm_start_s = model->warm_start_s;
+  const double warm_elapsed_s = model->warm_elapsed_s;
+  const uint32_t sequence = model->sequence;
+  model->seeded = false;
+  model->ready = false;
+  model->head = model->count = 0U;
+  for (unsigned i = 0; i < count; i++) {
+    const struct VsNavReplaySample *sample =
+      &nav_replay.samples[(first + i) % VS_NAV_REPLAY_CAPACITY];
+    vs_model_command_with_velocity(model, sample->time_s,
+      sample->requested_roll_accel - trim_accel, sample->right_velocity, true);
+  }
+
+  /* NAV already completed the readiness interval with valid inputs. */
+  model->warm_start_s = warm_start_s;
+  model->warm_elapsed_s = warm_elapsed_s;
+  model->sequence = sequence;
+  model->ready = model->seeded && model->count == count;
+}
+#endif
+
 void visual_servoing_module_init(void);
 
 void visual_servoing_module_run(bool in_flight);
@@ -759,14 +854,10 @@ static void visual_servoing_kf_warmup_note_valid_frame(uint32_t now_us);
  */
 
 /*
- * Compute one instantaneous body-frame roll-trim estimate from
- * the standard NAV horizontal-guidance integral contribution.
- *
- * Returns:
- *   true  -> valid sample written to *roll_trim_out
- *   false -> no valid sample available
+ * Project the NAV integral into body roll for the pre-roll model
+ * and the simulation trim estimator.
  */
-static bool visual_servoing_get_nav_roll_trim(float *roll_trim_out);
+static bool visual_servoing_get_nav_roll_integral(float *roll_integral_out);
 
 
 /*
@@ -782,40 +873,81 @@ static void visual_servoing_reset_roll_trim_average(void);
  */
 static void visual_servoing_update_roll_trim_average(uint32_t now_us);
 
+struct VsPitchTrimSample {
+  uint32_t time_us;
+  float pitch;
+};
+
 static struct {
-  uint32_t start_us;
-  uint32_t sample_count;
+  struct VsPitchTrimSample samples[VS_PITCH_TRIM_CAPACITY];
+  unsigned first;
+  unsigned count;
   float sum;
+  float average;
   bool valid;
 } nav_pitch_trim;
 
 static void visual_servoing_reset_pitch_trim_average(void)
 {
-  nav_pitch_trim.sample_count = 0U;
+  nav_pitch_trim.first = 0U;
+  nav_pitch_trim.count = 0U;
+  nav_pitch_trim.sum = 0.0f;
   nav_pitch_trim.valid = false;
 }
 
-static void visual_servoing_update_pitch_trim_average(uint32_t now_us, float cos_psi, float sin_psi)
+static void visual_servoing_drop_oldest_pitch_trim_sample(void)
 {
-  const float trim_i_n = ANGLE_FLOAT_OF_BFP(guidance_h_i_cmd_diag.x);
-  const float trim_i_e = ANGLE_FLOAT_OF_BFP(guidance_h_i_cmd_diag.y);
-  /* Match NAV's sign convention: negative pitch commands forward acceleration. */
-  float sample = -(cos_psi * trim_i_n + sin_psi * trim_i_e);
+  nav_pitch_trim.sum -= nav_pitch_trim.samples[nav_pitch_trim.first].pitch;
+  nav_pitch_trim.first = (nav_pitch_trim.first + 1U) % VS_PITCH_TRIM_CAPACITY;
+  nav_pitch_trim.count--;
+}
+
+static void visual_servoing_update_pitch_trim_average(uint32_t now_us)
+{
+  /* Full body-axis NAV pitch request sent to the attitude controller. */
+  float sample = ANGLE_FLOAT_OF_BFP(stab_att_sp_euler.theta);
   if (!isfinite(sample)) {
     visual_servoing_reset_pitch_trim_average();
     return;
   }
 
-  BoundAbs(sample, RadOfDeg(VS_PITCH_TRIM_ABS_MAX_DEG));
-  if (nav_pitch_trim.sample_count == 0U) {
-    nav_pitch_trim.start_us = now_us;
-    nav_pitch_trim.sum = 0.0f;
+  if (nav_pitch_trim.count > 0U) {
+    const unsigned last = (nav_pitch_trim.first + nav_pitch_trim.count - 1U) % VS_PITCH_TRIM_CAPACITY;
+    const uint32_t gap_us = now_us - nav_pitch_trim.samples[last].time_us;
+    if (gap_us == 0U) {
+      return;
+    }
+    if (gap_us > VS_PITCH_TRIM_MAX_SAMPLE_GAP_US) {
+      visual_servoing_reset_pitch_trim_average();
+    }
   }
 
+  if (nav_pitch_trim.count == VS_PITCH_TRIM_CAPACITY) {
+    visual_servoing_drop_oldest_pitch_trim_sample();
+  }
+  BoundAbs(sample, RadOfDeg(VS_PITCH_TRIM_ABS_MAX_DEG));
+  const unsigned next = (nav_pitch_trim.first + nav_pitch_trim.count) % VS_PITCH_TRIM_CAPACITY;
+  nav_pitch_trim.samples[next] = (struct VsPitchTrimSample){ .time_us = now_us, .pitch = sample };
   nav_pitch_trim.sum += sample;
-  nav_pitch_trim.sample_count++;
-  nav_pitch_trim.valid = nav_pitch_trim.sample_count >= VS_PITCH_TRIM_MIN_SAMPLES &&
-    (now_us - nav_pitch_trim.start_us) >= VS_PITCH_TRIM_AVG_TIME_US;
+  nav_pitch_trim.count++;
+
+  /* Keep one sample at or before the window start to verify coverage. */
+  while (nav_pitch_trim.count > 1U &&
+         now_us - nav_pitch_trim.samples[(nav_pitch_trim.first + 1U) % VS_PITCH_TRIM_CAPACITY].time_us
+         >= VS_PITCH_TRIM_AVG_TIME_US) {
+    visual_servoing_drop_oldest_pitch_trim_sample();
+  }
+
+  const struct VsPitchTrimSample *oldest = &nav_pitch_trim.samples[nav_pitch_trim.first];
+  const uint32_t span_us = now_us - oldest->time_us;
+  const bool oldest_outside_window = span_us > VS_PITCH_TRIM_AVG_TIME_US;
+  const unsigned samples_in_window = nav_pitch_trim.count - oldest_outside_window;
+  nav_pitch_trim.valid = span_us >= VS_PITCH_TRIM_AVG_TIME_US &&
+                         samples_in_window >= VS_PITCH_TRIM_MIN_SAMPLES;
+  if (nav_pitch_trim.valid) {
+    const float sum_in_window = nav_pitch_trim.sum - (oldest_outside_window ? oldest->pitch : 0.0f);
+    nav_pitch_trim.average = sum_in_window / (float)samples_in_window;
+  }
 }
 
 /*
@@ -1399,6 +1531,9 @@ void visual_servoing_request_start(void)
 void visual_servoing_cancel_request(void)
 {
   lateral_image_reference.valid = false;
+#ifndef VS_SIM_NO_EXT_POSE
+  nav_replay.count = 0U;
+#endif
   visual_servoing_reset_pitch_trim_average();
   visual_servoing.mu_y_control=0;
   visual_servoing.applied_command_valid=false;
@@ -1646,12 +1781,12 @@ static float visual_servoing_image_position_accel(void)
  * ==============================================================
  */
 
-static bool visual_servoing_get_nav_roll_trim(float *roll_trim_out)
+static bool visual_servoing_get_nav_roll_integral(float *roll_integral_out)
 {
   /*
    * Caller must provide storage for the result.
    */
-  if (roll_trim_out == NULL) {
+  if (roll_integral_out == NULL) {
     return false;
   }
 
@@ -1748,7 +1883,7 @@ static bool visual_servoing_get_nav_roll_trim(float *roll_trim_out)
   /*
    * Return the valid bounded sample.
    */
-  *roll_trim_out = sample;
+  *roll_integral_out = sample;
 
   return true;
 }
@@ -1762,6 +1897,9 @@ static bool visual_servoing_get_nav_roll_trim(float *roll_trim_out)
 
 static void visual_servoing_reset_roll_trim_average(void)
 {
+#ifndef VS_SIM_NO_EXT_POSE
+  nav_replay.count = 0U;
+#endif
   /*
    * Latest instantaneous sample.
    */
@@ -1818,23 +1956,27 @@ static void visual_servoing_reset_roll_trim_average(void)
 
 static void visual_servoing_update_roll_trim_average(uint32_t now_us)
 {
+#ifdef VS_SIM_NO_EXT_POSE
   float sample = 0.0f;
+  const bool sample_valid = visual_servoing_get_nav_roll_integral(&sample);
+#else
+  /* While NAV/HOVER owns guidance, phi is its full body-roll request. */
+  const float requested_roll = ANGLE_FLOAT_OF_BFP(stab_att_sp_euler.phi);
+  float sample = requested_roll;
+  const bool sample_valid = isfinite(sample);
+  BoundAbs(sample, RadOfDeg(VS_ROLL_TRIM_ABS_MAX_DEG));
+#endif
 
-
-  /*
-   * Obtain one instantaneous NAV-derived body-roll trim estimate.
-   *
-   * We require an uninterrupted sequence of valid samples.
-   * Therefore an invalid sample destroys the current averaging
-   * interval rather than silently inserting zero or continuing
-   * across bad data.
-   */
-  if (!visual_servoing_get_nav_roll_trim(&sample)) {
+  if (!sample_valid) {
     visual_servoing_reset_roll_trim_average();
-
     return;
   }
 
+#ifndef VS_SIM_NO_EXT_POSE
+  if (VS_SELF_OSC) {
+    visual_servoing_record_nav_sample(now_us, requested_roll);
+  }
+#endif
 
   /*
    * First valid sample of this uninterrupted averaging interval.
@@ -1914,7 +2056,7 @@ static void visual_servoing_capture_reference(void)
    *
    *   VS_SETTLE
    *      -> complete velocity + position gate
-   *      -> average NAV integral roll bias
+   *      -> average pre-switch NAV roll samples
    *      -> roll_trim_average_valid
    *      -> AP_MODE_MODULE
    *      -> this function
@@ -1947,7 +2089,7 @@ static void visual_servoing_capture_reference(void)
     visual_servoing.pitch_trim = 0.0f;
   #elif VS_PITCH_TRIM_FROM_NAV
     visual_servoing.pitch_trim = nav_pitch_trim.valid
-      ? nav_pitch_trim.sum / (float)nav_pitch_trim.sample_count
+      ? nav_pitch_trim.average
       : RadOfDeg(VS_PITCH_TRIM_FALLBACK_DEG);
   #else
     visual_servoing.pitch_trim = RadOfDeg(VS_FIXED_PITCH_TRIM_DEG);
@@ -2526,8 +2668,9 @@ static void visual_servoing_update_activation(uint32_t now_us)
 
   if (VS_PITCH_TRIM_FROM_NAV) {
     const float forward_position_error = cos_psi * position_error_n + sin_psi * position_error_e;
-    if (forward_ok && fabsf(forward_position_error) <= visual_servoing.settle_horizontal_pos_max) {
-      visual_servoing_update_pitch_trim_average(now_us, cos_psi, sin_psi);
+    const bool raw_forward_ok = fabsf(visual_servoing.settle_forward_velocity) <= visual_servoing.settle_fwd_speed_max;
+    if (forward_ok && raw_forward_ok && fabsf(forward_position_error) <= visual_servoing.settle_horizontal_pos_max) {
+      visual_servoing_update_pitch_trim_average(now_us);
     } else {
       visual_servoing_reset_pitch_trim_average();
     }
@@ -2624,8 +2767,8 @@ static void visual_servoing_update_model_preroll(double now)
                         guidance_h.mode == GUIDANCE_H_MODE_HOVER;
   const bool valid_input = visual_servoing.activation_requested && nav_mode &&
                            autopilot_in_flight() && visual_servoing_pose_available();
-  float trim_roll;
-  if (!valid_input || !visual_servoing_get_nav_roll_trim(&trim_roll)) {
+  float nav_roll_integral;
+  if (!valid_input || !visual_servoing_get_nav_roll_integral(&nav_roll_integral)) {
     vs_model_command(model, now, 0.0, false, false);
     return;
   }
@@ -2634,8 +2777,8 @@ static void visual_servoing_update_model_preroll(double now)
   const float psi = stateGetNedToBodyEulers_f()->psi;
   const float velocity_right = -sinf(psi) * v->x + cosf(psi) * v->y;
   const float nav_roll = ANGLE_FLOAT_OF_BFP(stab_att_sp_euler.phi);
-  /* MODULE adds trim in acceleration units before converting to roll. */
-  const float lateral_command = 9.81f * (tanf(nav_roll) - tanf(trim_roll));
+  /* The pre-roll model uses the NAV correction above the integral baseline. */
+  const float lateral_command = 9.81f * (tanf(nav_roll) - tanf(nav_roll_integral));
   vs_model_command_with_velocity(model, now, lateral_command, velocity_right, valid_input);
 #endif
 }
@@ -3700,6 +3843,14 @@ void guidance_h_module_enter(void)
    * settle gate has completed and Paparazzi has selected MODULE.
    */
   reset_all_vars();
+
+#ifndef VS_SIM_NO_EXT_POSE
+  if (VS_SELF_OSC && visual_servoing.activation_state == VS_ACTIVATION_READY &&
+      visual_servoing.roll_trim_average_valid) {
+    visual_servoing_replay_nav_model(visual_servoing.module_entry_s);
+  }
+  nav_replay.count = 0U;
+#endif
 
   /*
    * Mark activation complete.
